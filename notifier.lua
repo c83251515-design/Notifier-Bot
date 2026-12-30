@@ -135,7 +135,12 @@ local function commas(number)
     return text
 end
 
--- every number in the save is listed, so no currency name has to be assumed
+-- currency keys in the save are spaced ("Tech Coins"); single words are listed here
+local SINGLE_WORD = { Diamonds = true, Gems = true, Coins = true, Stars = true, Popsicles = true, RAP = true }
+local function is_currency(key)
+    return SINGLE_WORD[key] == true or string.find(key, " ", 1, true) ~= nil
+end
+
 local function status_text()
     local lines = { string.format("🟢 Online as %s | %d min | updated <t:%d:R>",
         Player.Name, math.floor((os.clock() - started) / 60), os.time()) }
@@ -150,7 +155,7 @@ local function status_text()
         table.insert(lines, "Pets: " .. commas(count))
         local keys = {}
         for key, value in pairs(current) do
-            if type(key) == "string" and type(value) == "number" and value >= 0 and value < math.huge then
+            if type(key) == "string" and type(value) == "number" and value > 0 and value < math.huge and is_currency(key) then
                 table.insert(keys, key)
             end
         end
