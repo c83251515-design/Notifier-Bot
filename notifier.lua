@@ -1,4 +1,4 @@
--- PSX notifier. Set getgenv().PSX_WEBHOOK and getgenv().PSX_DISCORD_ID first (the bot's /setup gives both).
+-- PSX notifier. Run the lines the bot's /setup gives you; the same lines work on every account.
 local CFG = {
     BEAT_SECONDS = 20,
     SCAN_SECONDS = 3,
@@ -7,13 +7,17 @@ local CFG = {
 }
 
 local env = getgenv and getgenv() or _G
-local url, user_id = env.PSX_WEBHOOK, env.PSX_DISCORD_ID
+local hooks, user_id = env.PSX_WEBHOOKS, env.PSX_DISCORD_ID
 local send_request = request or http_request or (syn and syn.request) or (http and http.request)
-if type(url) ~= "string" or not string.match(url, "^https://[%w%.]*discord%.com/api/webhooks/%d+/[%w_%-]+$") then
-    warn("[PSX notify] PSX_WEBHOOK is missing or not a Discord webhook link")
-    return
+for _, kind in ipairs({ "huges", "merchant", "alerts", "status" }) do
+    local link = type(hooks) == "table" and hooks[kind]
+    if type(link) ~= "string" or not string.match(link, "^https://[%w%.]*discord%.com/api/webhooks/%d+/[%w_%-]+$") then
+        warn("[PSX notify] PSX_WEBHOOKS." .. kind .. " is missing; run /setup again")
+        return
+    end
 end
 if not send_request then warn("[PSX notify] executor has no request function") return end
+local url = hooks.status
 
 if env.psx_notify_stop then env.psx_notify_stop() end
 local alive, connections = true, {}
@@ -62,14 +66,18 @@ local function read_settings(response)
     end
 end
 
-local function notify(title, text, color, ping, feature)
+-- channel: which webhook; image: optional thumbnail link
+local function notify(channel, title, text, color, ping, feature, image)
     if feature and enabled[feature] == false then return end
     local mention = ping and enabled.ping ~= false and type(user_id) == "string" and string.match(user_id, "^%d+$") ~= nil
-    return call("POST", url, {
+    local footer = Player.Name
+    if channel == "merchant" then footer = footer .. " | " .. tostring(game.JobId) end
+    return call("POST", hooks[channel], {
         content = mention and ("<@" .. user_id .. ">") or "",
         allowed_mentions = { parse = {}, users = mention and { user_id } or nil },
         embeds = { { title = title, description = text, color = color,
-            footer = { text = Player.Name }, timestamp = DateTime.now():ToIsoDate() } },
+            thumbnail = image and { url = image } or nil,
+            footer = { text = footer }, timestamp = DateTime.now():ToIsoDate() } },
     })
 end
 
@@ -82,7 +90,32 @@ local function huge_name(pet)
     local info = library.Directory.Pets[tostring(pet.id)]
     if not (info and info.huge) then return nil end
     local variant = pet.dm and "Dark Matter " or pet.r and "Rainbow " or pet.g and "Golden " or ""
-    return variant .. tostring(info.name or pet.id)
+    return variant .. tostring(info.name or pet.id), info
+end
+
+-- The directory's image field name is not known, so take any asset id, preferring "thumb" keys.
+local function icon_url(info, golden)
+    local best, best_score
+    for key, value in pairs(info) do
+        local asset = type(value) == "string" and string.match(value, "^rbxassetid://(%d+)$")
+        if asset then
+            local name = string.lower(tostring(key))
+            local score = (string.find(name, "thumb", 1, true) and 2 or 0)
+                + ((string.find(name, "gold", 1, true) ~= nil) == (golden == true) and 1 or 0)
+            if not best_score or score > best_score then best, best_score = asset, score end
+        end
+    end
+    if not best then
+        warn("[PSX notify] no image id found for this pet")
+        return nil
+    end
+    local ok, result = pcall(function()
+        local body = game:HttpGet("https://thumbnails.roblox.com/v1/assets?assetIds=" .. best
+            .. "&size=420x420&format=Png")
+        return HttpService:JSONDecode(body).data[1].imageUrl
+    end)
+    if ok and type(result) == "string" and result ~= "" then return result end
+    warn("[PSX notify] could not load the pet image")
 end
 
 local save = get_save()
@@ -95,15 +128,43 @@ for _, pet in pairs(save.Pets) do
 end
 
 local started, was_full = os.clock(), false
+local function commas(number)
+    local text = string.format("%.0f", number)
+    local count
+    repeat text, count = string.gsub(text, "^(%d+)(%d%d%d)", "%1,%2") until count == 0
+    return text
+end
+
+-- every number in the save is listed, so no currency name has to be assumed
 local function status_text()
-    local hook = env.psx_hook
-    local hatches = hook and hook.stats and hook.stats.hatches
+    local lines = { string.format("🟢 Online as %s | %d min | updated <t:%d:R>",
+        Player.Name, math.floor((os.clock() - started) / 60), os.time()) }
     local current = get_save()
-    local count = 0
-    if current then for _ in pairs(current.Pets) do count = count + 1 end end
-    return string.format("🟢 Online as %s | %d min | pets %d%s | updated <t:%d:R>",
-        Player.Name, math.floor((os.clock() - started) / 60), count,
-        hatches and (" | hatched " .. hatches) or "", os.time())
+    if current then
+        local count, huges = 0, {}
+        for _, pet in pairs(current.Pets) do
+            count = count + 1
+            local name = huge_name(pet)
+            if name then huges[name] = (huges[name] or 0) + 1 end
+        end
+        table.insert(lines, "Pets: " .. commas(count))
+        local keys = {}
+        for key, value in pairs(current) do
+            if type(key) == "string" and type(value) == "number" and value >= 0 and value < math.huge then
+                table.insert(keys, key)
+            end
+        end
+        table.sort(keys)
+        for _, key in ipairs(keys) do table.insert(lines, key .. ": " .. commas(current[key])) end
+        for name, amount in pairs(huges) do table.insert(lines, name .. ": " .. amount) end
+    end
+    local length, kept = 0, {}
+    for _, line in ipairs(lines) do
+        length = length + #line + 1
+        if length > 1900 then break end
+        table.insert(kept, line)
+    end
+    return table.concat(kept, "\n")
 end
 
 -- the status message id is kept on disk, so a rejoin or re-run edits the same message
@@ -155,13 +216,15 @@ task.spawn(function()
                 count = count + 1
                 if pet.uid and not known[pet.uid] then
                     known[pet.uid] = true
-                    local name = huge_name(pet)
-                    if name then notify("🎉 New huge pet", name, 0xFF286E, true, "huge") end
+                    local name, info = huge_name(pet)
+                    if name and enabled.huge ~= false then
+                        notify("huges", "🎉 New huge pet", name, 0xFF286E, true, "huge", icon_url(info, pet.g))
+                    end
                 end
             end
             local full = type(current.MaxSlots) == "number" and count >= current.MaxSlots
             if full and not was_full then
-                notify("📦 Inventory full", count .. "/" .. current.MaxSlots, 0xE0A020, true, "inventory")
+                notify("alerts", "📦 Inventory full", count .. "/" .. current.MaxSlots, 0xE0A020, true, "inventory")
             end
             was_full = full
         end
@@ -176,7 +239,7 @@ table.insert(connections, GuiService.ErrorMessageChanged:Connect(function()
     local ok, kind = pcall(function() return GuiService:GetErrorType() end)
     if ok and string.find(tostring(kind), "Teleport", 1, true) then return end
     env.psx_notify_stop()
-    notify("🔴 Disconnected", message, 0xC84141, true, "disconnect")
+    notify("alerts", "🔴 Disconnected", message, 0xC84141, true, "disconnect")
 end))
 
 -- the game announces the merchant in system chat, wrapped in rich text tags
@@ -190,9 +253,9 @@ local ok, err = pcall(function()
         local left = string.find(lower, "departed", 1, true) ~= nil
         if os.clock() < (next_merchant[left] or 0) then return end
         next_merchant[left] = os.clock() + CFG.MERCHANT_COOLDOWN
-        if not left then notify("🛒 Merchant arrived", text, 0x408CFF, true, "merchant") end
+        if not left then notify("merchant", "🛒 Merchant arrived", text, 0x408CFF, true, "merchant") end
     end))
 end)
 if not ok then warn("[PSX notify] merchant alerts unavailable: " .. tostring(err)) end
 
-notify("✅ Tracker connected", "Huge pets, merchant, full inventory and disconnects will show here.", 0x2EAA5A, false)
+notify("alerts", "✅ Tracker connected", Player.Name .. " is being tracked.", 0x2EAA5A, false)
