@@ -153,6 +153,12 @@ local function status_text()
             if name then huges[name] = (huges[name] or 0) + 1 end
         end
         table.insert(lines, "Pets: " .. commas(count))
+        if type(current.MaxSlots) == "number" then table.insert(lines, "Slots: " .. commas(current.MaxSlots)) end
+        -- only known when the hatch script publishes its counter
+        local hatch = env.psx_hook
+        if hatch and hatch.stats and type(hatch.stats.hatches) == "number" then
+            table.insert(lines, "Hatched: " .. commas(hatch.stats.hatches))
+        end
         local keys = {}
         for key, value in pairs(current) do
             if type(key) == "string" and type(value) == "number" and value > 0 and value < math.huge and is_currency(key) then
