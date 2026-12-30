@@ -1,7 +1,8 @@
-"""Private webhook channel per user, plus an offline alert when an account's heartbeat stops."""
+"""PSX tracker: one private category per user, shared by all of that user's Roblox accounts."""
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -15,18 +16,17 @@ GUILD_ID = os.environ.get("GUILD_ID", "").strip()
 if not TOKEN or not GUILD_ID.isdigit():
     sys.exit("Set DISCORD_TOKEN and GUILD_ID (numbers only) before starting the bot.")
 GUILD = discord.Object(id=int(GUILD_ID))
-NOTIFIER_URL = os.environ.get("NOTIFIER_URL", "").strip()  # raw link to notifier.lua
-DB_FILE = Path(__file__).with_name("users.json")
-CATEGORY = "trackers"
+NOTIFIER_URL = os.environ.get("NOTIFIER_URL", "").strip()
+DB_FILE = Path(__file__).with_name("accounts.json")
 OFFLINE_AFTER = 200  # seconds; the script beats every 20
+CHANNELS = ("huges", "merchant", "alerts", "status", "commands")
+HOOKED = ("huges", "merchant", "alerts", "status")
 FEATURES = {"huge": "Huge pets", "merchant": "Merchant", "inventory": "Inventory full",
             "disconnect": "Disconnect", "offline": "Offline alert", "ping": "Ping me"}
 
 users: dict[str, dict] = json.loads(DB_FILE.read_text(encoding="utf-8")) if DB_FILE.exists() else {}
-# status message id -> (webhook id, channel id, time). One entry per account, so several accounts can
-# share a channel. Memory only, so a bot restart raises no false alerts.
-last_beat: dict[int, tuple[int, int, float]] = {}
-last_content: dict[int, str] = {}  # tells a heartbeat apart from our own settings edit
+last_beat: dict[tuple[str, str], float] = {}  # (user id, account); memory only, so restarts raise no alerts
+merchant_seen: dict[tuple, float] = {}
 lock = asyncio.Lock()
 
 
@@ -36,73 +36,53 @@ def save() -> None:
     tmp.replace(DB_FILE)
 
 
-def record_beat(webhook_id: int, channel_id: int, message_id: int) -> None:
-    for record in users.values():
-        if record["webhook"] == webhook_id and record["channel"] == channel_id:
-            last_beat[message_id] = (webhook_id, channel_id, time.monotonic())
+def owner_of(kind: str, webhook_id: int) -> str | None:
+    return next((u for u, r in users.items() if r["hooks"].get(kind) == webhook_id), None)
 
 
-def pop_stale(now: float) -> list[tuple[int, int, int]]:
-    """Removes and returns (message id, webhook id, channel id) of accounts that went quiet."""
-    stale = [(message, hook, channel) for message, (hook, channel, seen) in last_beat.items()
-             if now - seen >= OFFLINE_AFTER]
-    for message, _, _ in stale:
-        del last_beat[message]
-    return stale
+def is_on(user_id: str, account: str, feature: str) -> bool:
+    record = users[user_id]
+    own = record["accounts"].get(account, {}).get("settings", {})
+    return own.get(feature, record["settings"].get(feature, True))
 
 
-def owner_of(webhook_id: int) -> str | None:
-    return next((u for u, r in users.items() if r["webhook"] == webhook_id), None)
-
-
-def is_on(user_id: str, feature: str) -> bool:
-    return users[user_id].get("settings", {}).get(feature, True)
-
-
-def settings_text(user_id: str) -> str:
+def settings_text(user_id: str, account: str) -> str:
     # notifier.lua parses these "name: on/off" lines
-    return "\n".join(f"{name}: {'on' if is_on(user_id, name) else 'off'}" for name in FEATURES)
+    return "\n".join(f"{f}: {'on' if is_on(user_id, account, f) else 'off'}" for f in FEATURES)
 
 
-async def push_settings(channel_id: int, webhook_id: int, message_id: int, user_id: str) -> None:
-    channel = bot.get_channel(channel_id)
-    if channel is None:
+def account_name(content: str) -> str | None:
+    match = re.search(r"Online as (\w+)", content)
+    return match.group(1) if match else None
+
+
+def totals(contents: list[str]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for content in contents:
+        for name, value in re.findall(r"^([^:\n]+): ([\d,]+)$", content, re.M):
+            out[name] = out.get(name, 0) + int(value.replace(",", ""))
+    return out
+
+
+async def push_settings(user_id: str, account: str) -> None:
+    record = users[user_id]
+    message = record["accounts"].get(account, {}).get("message")
+    channel = bot.get_channel(record["channels"]["status"])
+    if not message or channel is None:
         return
     try:
-        hook = next((h for h in await channel.webhooks() if h.id == webhook_id), None)
+        hook = next((h for h in await channel.webhooks() if h.id == record["hooks"]["status"]), None)
         if hook is not None:
-            embed = discord.Embed(title="Alert settings", description=settings_text(user_id))
-            await hook.edit_message(message_id, embed=embed)
+            embed = discord.Embed(title="Alert settings", description=settings_text(user_id, account))
+            await hook.edit_message(message, embed=embed)
     except discord.HTTPException as error:
-        print(f"settings update failed for {user_id}: {error}")
-
-
-async def category_with_room(guild: discord.Guild) -> discord.CategoryChannel:
-    index = 1
-    while True:
-        name = f"{CATEGORY}-{index}"
-        category = discord.utils.get(guild.categories, name=name)
-        if category is None:
-            hidden = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                      guild.me: discord.PermissionOverwrite(view_channel=True)}
-            return await guild.create_category(name, overwrites=hidden)
-        if len(category.channels) < 50:  # Discord's per-category limit
-            return category
-        index += 1
-
-
-def instructions(user_id: int, url: str) -> str:
-    lines = [f'getgenv().PSX_WEBHOOK = "{url}"', f'getgenv().PSX_DISCORD_ID = "{user_id}"']
-    if NOTIFIER_URL:
-        lines.append(f'loadstring(game:HttpGet("{NOTIFIER_URL}"))()')
-    else:
-        lines.append("-- paste the whole of notifier.lua below these two lines")
-    return "Keep this secret, anyone with the link can post in your channel.\n```lua\n" + "\n".join(lines) + "\n```"
+        print(f"settings update failed for {account}: {error}")
 
 
 class Bot(discord.Client):
     def __init__(self) -> None:
-        super().__init__(intents=discord.Intents(guilds=True, guild_messages=True))
+        intents = discord.Intents(guilds=True, guild_messages=True, message_content=True)
+        super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self) -> None:
@@ -115,130 +95,206 @@ class Bot(discord.Client):
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         webhook_id = payload.data.get("webhook_id")
-        content = payload.data.get("content")
-        if not webhook_id or content is None or last_content.get(payload.message_id) == content:
+        content = payload.data.get("content") or ""
+        account = account_name(content)
+        user_id = owner_of("status", int(webhook_id)) if webhook_id else None
+        if user_id is None or account is None:
             return
-        user_id = owner_of(int(webhook_id))
-        if user_id is None:
+        entry = users[user_id]["accounts"].setdefault(account, {"settings": {}})
+        # our own settings edit leaves the content unchanged and must not count as a heartbeat
+        if entry.get("content") != content:
+            entry["content"], entry["message"] = content, payload.message_id
+            last_beat[(user_id, account)] = time.monotonic()
+            save()
+            embeds = payload.data.get("embeds") or [{}]
+            if embeds[0].get("description") != settings_text(user_id, account):
+                await push_settings(user_id, account)
+
+    async def on_message(self, message: discord.Message) -> None:
+        if not message.webhook_id or not message.embeds:
             return
-        last_content[payload.message_id] = content
-        record_beat(int(webhook_id), payload.channel_id, payload.message_id)
-        embeds = payload.data.get("embeds") or [{}]
-        if embeds[0].get("description") != settings_text(user_id):
-            await push_settings(payload.channel_id, int(webhook_id), payload.message_id, user_id)
+        embed = message.embeds[0]
+        footer = (embed.footer.text or "").split(" | ")
+        user_id = owner_of("alerts", message.webhook_id)
+        if user_id and "Disconnected" in (embed.title or ""):
+            last_beat.pop((user_id, footer[0]), None)  # already reported by the script
+        user_id = owner_of("merchant", message.webhook_id)
+        if user_id is None or len(footer) < 2:
+            return
+        now = time.monotonic()
+        key = (user_id, footer[1], embed.title, embed.description)  # footer[1] is the game server
+        if now - merchant_seen.get(key, -1e9) < 600:
+            try:
+                hook = next((h for h in await message.channel.webhooks() if h.id == message.webhook_id), None)
+                if hook is not None:
+                    await hook.delete_message(message.id)
+            except discord.HTTPException as error:
+                print(f"could not remove duplicate merchant: {error}")
+        else:
+            merchant_seen[key] = now
 
 
 bot = Bot()
 
 
-@bot.tree.command(description="Create your private tracker channel")
+def private(guild: discord.Guild, member: discord.Member, can_talk: bool) -> dict:
+    return {guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            member: discord.PermissionOverwrite(view_channel=True, send_messages=can_talk,
+                                                read_message_history=True),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                  manage_webhooks=True)}
+
+
+def instructions(user_id: str, urls: dict[str, str]) -> str:
+    lines = ["getgenv().PSX_WEBHOOKS = {"]
+    lines += [f'    {kind} = "{url}",' for kind, url in urls.items()]
+    lines += ["}", f'getgenv().PSX_DISCORD_ID = "{user_id}"']
+    lines.append(f'loadstring(game:HttpGet("{NOTIFIER_URL}"))()' if NOTIFIER_URL
+                 else "-- paste the whole of notifier.lua below")
+    return ("Run this on every account. Keep it secret.\n```lua\n" + "\n".join(lines) + "\n```")
+
+
+async def build(guild: discord.Guild, member: discord.Member, fresh_hooks: bool) -> dict[str, str]:
+    """Creates whatever is missing and returns the webhook links."""
+    user_id = str(member.id)
+    record = users.setdefault(user_id, {"channels": {}, "hooks": {}, "settings": {}, "accounts": {}})
+    category = guild.get_channel(record.get("category", 0))
+    if category is None:
+        category = await guild.create_category(f"psx-{member.name}", overwrites=private(guild, member, False))
+        record["category"] = category.id
+        save()
+    urls = {}
+    for kind in CHANNELS:
+        channel = guild.get_channel(record["channels"].get(kind, 0))
+        if channel is None:
+            channel = await guild.create_text_channel(
+                kind, category=category, overwrites=private(guild, member, kind == "commands"))
+            record["channels"][kind] = channel.id
+            save()
+        if kind not in HOOKED:
+            continue
+        hooks = [h for h in await channel.webhooks() if h.user and h.user.id == bot.user.id]
+        if fresh_hooks:
+            for old in hooks:
+                await old.delete()
+            hooks = []
+        hook = hooks[0] if hooks else await channel.create_webhook(name="PSX Tracker")
+        record["hooks"][kind] = hook.id
+        urls[kind] = hook.url
+        save()
+    return urls
+
+
+async def send_links(interaction: discord.Interaction, fresh_hooks: bool) -> None:
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        async with lock:
+            urls = await build(interaction.guild, interaction.user, fresh_hooks)
+    except discord.HTTPException as error:
+        await interaction.followup.send(f"Discord refused: {error}. Check the bot's permissions.", ephemeral=True)
+        return
+    await interaction.followup.send(instructions(str(interaction.user.id), urls), ephemeral=True)
+
+
+@bot.tree.command(description="Create your tracker category")
 @app_commands.guild_only()
 async def setup(interaction: discord.Interaction) -> None:
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    guild, member = interaction.guild, interaction.user
-    try:
-        async with lock:
-            record = users.get(str(member.id))
-            channel = guild.get_channel(record["channel"]) if record else None
-            if channel is None:
-                overwrites = {
-                    guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                    member: discord.PermissionOverwrite(view_channel=True, send_messages=False,
-                                                        read_message_history=True),
-                    guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                          manage_webhooks=True),
-                }
-                channel = await guild.create_text_channel(
-                    f"tracker-{member.name}", category=await category_with_room(guild), overwrites=overwrites)
-            hooks = await channel.webhooks()
-            hook = next((h for h in hooks if h.user and h.user.id == bot.user.id), None)
-            if hook is None:
-                hook = await channel.create_webhook(name="PSX Tracker")
-            users[str(member.id)] = {"channel": channel.id, "webhook": hook.id,
-                                     "settings": (record or {}).get("settings", {})}
-            save()
-    except discord.HTTPException as error:
-        await interaction.followup.send(f"Discord refused: {error}. Check the bot's permissions.", ephemeral=True)
-        return
-    await interaction.followup.send(f"{channel.mention}\n" + instructions(member.id, hook.url), ephemeral=True)
+    await send_links(interaction, False)
 
 
-@bot.tree.command(description="Replace your webhook if it leaked")
+@bot.tree.command(description="Replace your webhooks if they leaked")
 @app_commands.guild_only()
 async def newwebhook(interaction: discord.Interaction) -> None:
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    try:
-        async with lock:
-            record = users.get(str(interaction.user.id))
-            channel = interaction.guild.get_channel(record["channel"]) if record else None
-            if channel is None:
-                await interaction.followup.send("Run /setup first.", ephemeral=True)
-                return
-            for old in await channel.webhooks():
-                await old.delete()
-            hook = await channel.create_webhook(name="PSX Tracker")
-            for message, (webhook_id, _, _) in list(last_beat.items()):
-                if webhook_id == record["webhook"]:
-                    del last_beat[message]
-            record["webhook"] = hook.id
-            save()
-    except discord.HTTPException as error:
-        await interaction.followup.send(f"Discord refused: {error}. Check the bot's permissions.", ephemeral=True)
-        return
-    await interaction.followup.send(instructions(interaction.user.id, hook.url), ephemeral=True)
+    await send_links(interaction, True)
 
 
-def settings_reply(user_id: str) -> str:
-    return "\n".join(f"{'✅' if is_on(user_id, name) else '❌'} {label}" for name, label in FEATURES.items())
+async def account_choices(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    names = users.get(str(interaction.user.id), {}).get("accounts", {})
+    return [app_commands.Choice(name=n, value=n) for n in names if current.lower() in n.lower()][:25]
 
 
 @bot.tree.command(description="Turn an alert on or off")
 @app_commands.guild_only()
+@app_commands.describe(account="Leave empty for all accounts")
+@app_commands.autocomplete(account=account_choices)
 @app_commands.choices(
     feature=[app_commands.Choice(name="Everything", value="all")]
     + [app_commands.Choice(name=label, value=name) for name, label in FEATURES.items()],
     state=[app_commands.Choice(name="on", value="on"), app_commands.Choice(name="off", value="off")])
 async def toggle(interaction: discord.Interaction, feature: app_commands.Choice[str],
-                 state: app_commands.Choice[str]) -> None:
+                 state: app_commands.Choice[str], account: str | None = None) -> None:
     await interaction.response.defer(ephemeral=True, thinking=True)
     user_id = str(interaction.user.id)
+    record = users.get(user_id)
+    if record is None or (account and account not in record["accounts"]):
+        await interaction.followup.send("Unknown account, or run /setup first.", ephemeral=True)
+        return
     async with lock:
-        record = users.get(user_id)
-        if record is None:
-            await interaction.followup.send("Run /setup first.", ephemeral=True)
-            return
         for name in FEATURES if feature.value == "all" else [feature.value]:
-            record.setdefault("settings", {})[name] = state.value == "on"
+            if account:
+                record["accounts"][account]["settings"][name] = state.value == "on"
+            else:
+                record["settings"][name] = state.value == "on"
+                for entry in record["accounts"].values():
+                    entry["settings"].pop(name, None)
         save()
-    for message_id, (webhook_id, channel_id, _) in list(last_beat.items()):
-        if webhook_id == record["webhook"]:
-            await push_settings(channel_id, webhook_id, message_id, user_id)
+    for name in [account] if account else list(record["accounts"]):
+        await push_settings(user_id, name)
     await interaction.followup.send(
-        settings_reply(user_id) + "\nA running game picks this up within about 40 seconds.", ephemeral=True)
+        f"{feature.name}: **{state.value}** for {account or 'all accounts'}.", ephemeral=True)
 
 
-@bot.tree.command(description="Show which alerts are on")
+@bot.tree.command(name="settings", description="Show which alerts are on")
 @app_commands.guild_only()
-async def settings(interaction: discord.Interaction) -> None:
+async def show_settings(interaction: discord.Interaction) -> None:
     user_id = str(interaction.user.id)
-    text = settings_reply(user_id) if user_id in users else "Run /setup first."
-    await interaction.response.send_message(text, ephemeral=True)
+    if user_id not in users:
+        await interaction.response.send_message("Run /setup first.", ephemeral=True)
+        return
+    blocks = []
+    for account in list(users[user_id]["accounts"]) or [""]:
+        marks = " · ".join(f"{'✅' if is_on(user_id, account, f) else '❌'} {label}"
+                           for f, label in FEATURES.items())
+        blocks.append(f"**{account or 'All accounts'}**\n{marks}")
+    await interaction.response.send_message("\n".join(blocks)[:2000], ephemeral=True)
+
+
+@bot.tree.command(description="Show what your accounts have")
+@app_commands.guild_only()
+@app_commands.describe(account="Leave empty for all accounts plus totals")
+@app_commands.autocomplete(account=account_choices)
+async def stats(interaction: discord.Interaction, account: str | None = None) -> None:
+    accounts = users.get(str(interaction.user.id), {}).get("accounts", {})
+    chosen = {n: e for n, e in accounts.items() if account in (None, n) and e.get("content")}
+    if not chosen:
+        await interaction.response.send_message("No stats yet. Run the script and wait a minute.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    for entry in chosen.values():
+        await interaction.followup.send(entry["content"][:2000], ephemeral=True)
+    if len(chosen) > 1:
+        summed = totals([e["content"] for e in chosen.values()])
+        text = "\n".join(f"{name}: {value:,}" for name, value in summed.items())
+        await interaction.followup.send(f"**Totals, {len(chosen)} accounts**\n{text}"[:2000], ephemeral=True)
 
 
 @tasks.loop(seconds=30)
 async def watch_heartbeats() -> None:
-    for message_id, webhook_id, channel_id in pop_stale(time.monotonic()):
-        user_id = owner_of(webhook_id)
-        channel = bot.get_channel(channel_id)
-        if user_id is None or channel is None or not is_on(user_id, "offline"):
+    now = time.monotonic()
+    for key, seen in list(last_beat.items()):
+        if now - seen < OFFLINE_AFTER:
             continue
-        link = f"https://discord.com/channels/{GUILD_ID}/{channel_id}/{message_id}"
+        del last_beat[key]
+        user_id, account = key
+        channel = bot.get_channel(users[user_id]["channels"].get("alerts", 0))
+        if channel is None or not is_on(user_id, account, "offline"):
+            continue
         try:
             await channel.send(
-                f"<@{user_id}> 🔴 No heartbeat: the game closed, crashed or lost connection.\nAccount: {link}",
-                allowed_mentions=discord.AllowedMentions(users=is_on(user_id, "ping")))
+                f"<@{user_id}> 🔴 **{account}**: no heartbeat. The game closed, crashed or lost connection.",
+                allowed_mentions=discord.AllowedMentions(users=is_on(user_id, account, "ping")))
         except discord.HTTPException as error:
-            print(f"alert failed for {user_id}: {error}")
+            print(f"alert failed for {account}: {error}")
 
 
 @watch_heartbeats.before_loop
