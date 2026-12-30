@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiohttp
@@ -28,7 +29,10 @@ HOOKED = ("huges", "merchant", "alerts", "status")
 FEATURES = {"huge": "Huge pets", "merchant": "Merchant", "inventory": "Inventory full",
             "disconnect": "Disconnect", "offline": "Offline alert", "ping": "Ping me",
             "stuck": "Stuck alert", "summary": "Hourly summary", "daily": "Daily report",
-            "antiafk": "Anti-AFK", "rejoin": "Auto rejoin", "update": "Game update"}
+            "antiafk": "Anti-AFK", "rejoin": "Auto rejoin", "update": "Game update",
+            "hatch": "Hatching stopped", "online": "Back online", "lowcoins": "Low egg currency",
+            "morning": "Morning summary"}
+LOW_EGGS = 500  # warn when the currency buys fewer eggs than this
 PERIODS = {"summary": ("Last hour", 3600), "daily": ("Daily report", 86400)}
 STUCK_AFTER = 600
 SAMPLE_EVERY, SAMPLES = 600, 1008  # one graph point per 10 minutes, 7 days
@@ -57,9 +61,24 @@ def is_on(user_id: str, account: str, feature: str) -> bool:
     return own.get(feature, record["settings"].get(feature, True))
 
 
+def is_quiet(user_id: str) -> bool:
+    quiet = users[user_id].get("quiet")
+    if not quiet:
+        return False
+    hour = (datetime.now(timezone.utc) + timedelta(hours=quiet["offset"])).hour
+    return extras.in_quiet(hour, quiet["start"], quiet["end"])
+
+
+def may_ping(user_id: str, account: str) -> bool:
+    return is_on(user_id, account, "ping") and not is_quiet(user_id)
+
+
 def settings_text(user_id: str, account: str) -> str:
     # notifier.lua parses these "name: on/off" lines
-    lines = [f"{f}: {'on' if is_on(user_id, account, f) else 'off'}" for f in FEATURES]
+    lines = [f"{f}: {'on' if is_on(user_id, account, f) else 'off'}" for f in FEATURES if f != "ping"]
+    lines.append(f"ping: {'on' if may_ping(user_id, account) else 'off'}")
+    if is_quiet(user_id) and users[user_id]["quiet"]["huges"] and is_on(user_id, account, "ping"):
+        lines.append("hugeping: on")
     if users[user_id].get("watch"):
         lines.append("watch: " + "|".join(users[user_id]["watch"]))
     command = users[user_id]["accounts"].get(account, {}).get("cmd")
@@ -102,7 +121,7 @@ async def alert(user_id: str, account: str, title: str, text: str, ping: bool) -
     channel = bot.get_channel(users[user_id]["channels"].get("alerts", 0))
     if channel is None:
         return False
-    mention = ping and is_on(user_id, account, "ping")
+    mention = ping and may_ping(user_id, account)
     try:
         await channel.send(f"<@{user_id}>" if mention else None,
                            embed=discord.Embed(title=title, description=text[:4000]),
@@ -118,7 +137,7 @@ def current_values(user_id: str) -> dict[str, dict[str, int]]:
     return {n: extras.parse(e["content"]) for n, e in accounts.items() if e.get("content")}
 
 
-async def check_beat(user_id: str, account: str) -> None:
+async def check_beat(user_id: str, account: str, previous: str) -> None:
     key, now = (user_id, account), time.monotonic()
     entry = users[user_id]["accounts"][account]
     values = extras.parse(entry["content"])
@@ -129,6 +148,21 @@ async def check_beat(user_id: str, account: str) -> None:
     if not history or time.time() - history[-1][0] >= SAMPLE_EVERY:
         history.append([int(time.time()), extras.currencies(values)])
         del history[:-SAMPLES]
+
+    date = datetime.now(timezone.utc).date().isoformat()
+    entry["today"] = extras.add_today(entry.get("today", {}), date, extras.parse(previous), values)
+
+    went = entry.pop("offline_since", None)
+    if went and is_on(user_id, account, "online"):
+        await alert(user_id, account, f"🟢 {account} is back online",
+                    f"It was offline for about {max(1, int((time.time() - went) / 60))} minutes.", False)
+
+    left = values.get("Egg left")
+    if left is None or left >= LOW_EGGS * 2:
+        entry.pop("low_coins", None)
+    elif left < LOW_EGGS and not entry.get("low_coins") and is_on(user_id, account, "lowcoins"):
+        entry["low_coins"] = await alert(user_id, account, f"🪙 {account}: egg currency running low",
+                                         f"Enough for about {left:,} more eggs.", True)
 
     signature = extras.activity(values)
     state = activity_seen.get(key)
@@ -183,9 +217,10 @@ class Bot(discord.Client):
         entry = users[user_id]["accounts"].setdefault(account, {"settings": {}})
         # our own settings edit leaves the content unchanged and must not count as a heartbeat
         if entry.get("content") != content:
+            previous = entry.get("content", "")
             entry["content"], entry["message"] = content, payload.message_id
             last_beat[(user_id, account)] = time.monotonic()
-            await check_beat(user_id, account)
+            await check_beat(user_id, account, previous)
             save()
             embeds = payload.data.get("embeds") or [{}]
             if embeds[0].get("description") != settings_text(user_id, account):
@@ -199,6 +234,16 @@ class Bot(discord.Client):
         user_id = owner_of("alerts", message.webhook_id)
         if user_id and "Disconnected" in (embed.title or ""):
             last_beat.pop((user_id, footer[0]), None)  # already reported by the script
+            if footer[0] in users[user_id]["accounts"]:
+                users[user_id]["accounts"][footer[0]]["offline_since"] = time.time()
+                save()
+        user_id = owner_of("huges", message.webhook_id)
+        found = re.search(r"Eggs since last huge: ([\d,]+)", embed.description or "")
+        if user_id and found and footer[0] in users[user_id]["accounts"]:
+            counts = users[user_id]["accounts"][footer[0]].setdefault("luck", [])
+            counts.append(int(found[1].replace(",", "")))
+            del counts[:-500]
+            save()
         user_id = owner_of("merchant", message.webhook_id)
         if user_id is None or len(footer) < 2:
             return
@@ -359,6 +404,72 @@ async def stats(interaction: discord.Interaction, account: str | None = None) ->
         await interaction.followup.send(f"**Totals, {len(chosen)} accounts**\n{text}"[:2000], ephemeral=True)
 
 
+async def send_morning() -> None:
+    """Remembers each account when quiet hours start and reports once when they end."""
+    for user_id, record in users.items():
+        if is_quiet(user_id):
+            night = record.setdefault("night", {})
+            for account, values in current_values(user_id).items():
+                if (user_id, account) in last_beat and account not in night:
+                    night[account] = values
+                    save()
+            continue
+        night = record.pop("night", None)
+        if not night:
+            continue
+        now = current_values(user_id)
+        blocks = [f"**{a}**{'' if (user_id, a) in last_beat else ' (offline now)'}\n{extras.report(old, now[a])}"
+                  for a, old in night.items() if a in now and is_on(user_id, a, "morning")]
+        if blocks:
+            await alert(user_id, "", "🌅 While you were away", "\n\n".join(blocks), False)
+        save()
+
+
+@bot.tree.command(description="No pings during these hours; leave both hours empty to turn off")
+@app_commands.guild_only()
+@app_commands.describe(start="Hour you go to sleep, 0-23", end="Hour you wake up, 0-23",
+                       utc_offset="Italy is 1 in winter, 2 in summer", huges="Still ping for huge pets")
+async def quiet(interaction: discord.Interaction, start: app_commands.Range[int, 0, 23] | None = None,
+                end: app_commands.Range[int, 0, 23] | None = None,
+                utc_offset: app_commands.Range[int, -12, 14] = 1, huges: bool = True) -> None:
+    user_id = str(interaction.user.id)
+    if user_id not in users:
+        await interaction.response.send_message("Run /setup first.", ephemeral=True)
+        return
+    if start is None or end is None or start == end:
+        users[user_id].pop("quiet", None)
+        text = "Quiet hours off."
+    else:
+        users[user_id]["quiet"] = {"start": start, "end": end, "offset": utc_offset, "huges": huges}
+        text = f"Quiet from {start}:00 to {end}:00. Huge pings: {'on' if huges else 'off'}."
+    save()
+    await interaction.response.send_message(text, ephemeral=True)
+
+
+@bot.tree.command(description="How many eggs your huges took")
+@app_commands.guild_only()
+async def luck(interaction: discord.Interaction) -> None:
+    accounts = users.get(str(interaction.user.id), {}).get("accounts", {})
+    lines = [f"**{n}**: {extras.luck(e['luck'])}" for n, e in accounts.items() if e.get("luck")]
+    everything = [c for e in accounts.values() for c in e.get("luck", [])]
+    if len(lines) > 1:
+        lines.append(f"**All**: {extras.luck(everything)}")
+    await interaction.response.send_message(
+        "\n".join(lines)[:2000] or "No huge has been counted yet.", ephemeral=True)
+
+
+@bot.tree.command(description="Rank your accounts by today's hatching")
+@app_commands.guild_only()
+async def leaderboard(interaction: discord.Interaction) -> None:
+    accounts = users.get(str(interaction.user.id), {}).get("accounts", {})
+    date = datetime.now(timezone.utc).date().isoformat()
+    rows = sorted(((e["today"]["huges"], e["today"]["eggs"], n) for n, e in accounts.items()
+                   if e.get("today", {}).get("date") == date), reverse=True)
+    text = "\n".join(f"{i}. **{n}**: {h} huges, {eggs:,} eggs" for i, (h, eggs, n) in enumerate(rows, 1))
+    await interaction.response.send_message(
+        f"Today (UTC)\n{text}"[:2000] if rows else "Nothing hatched today yet.", ephemeral=True)
+
+
 async def send_reports() -> None:
     for user_id, account in list(last_beat):
         entry = users[user_id]["accounts"][account]
@@ -368,7 +479,8 @@ async def send_reports() -> None:
             if base and time.time() - base[0] < period:
                 continue
             # a base much older than the period comes from a long break, so only restart from here
-            if base and time.time() - base[0] < period * 1.5 and is_on(user_id, account, feature):
+            silenced = feature == "summary" and is_quiet(user_id) and is_on(user_id, account, "morning")
+            if base and time.time() - base[0] < period * 1.5 and is_on(user_id, account, feature) and not silenced:
                 await alert(user_id, account, f"📊 {title}: {account}", extras.report(base[1], values), False)
             entry["base"][feature] = [time.time(), values]
             save()
@@ -505,12 +617,15 @@ async def earnings(interaction: discord.Interaction, currency: str = "Diamonds",
 @tasks.loop(seconds=30)
 async def watch_heartbeats() -> None:
     await send_reports()
+    await send_morning()
     now = time.monotonic()
     for key, seen in list(last_beat.items()):
         if now - seen < OFFLINE_AFTER:
             continue
         del last_beat[key]
         activity_seen.pop(key, None)
+        users[key[0]]["accounts"][key[1]]["offline_since"] = time.time()
+        save()
         user_id, account = key
         channel = bot.get_channel(users[user_id]["channels"].get("alerts", 0))
         if channel is None or not is_on(user_id, account, "offline"):
@@ -518,7 +633,7 @@ async def watch_heartbeats() -> None:
         try:
             await channel.send(
                 f"<@{user_id}> 🔴 **{account}**: no heartbeat. The game closed, crashed or lost connection.",
-                allowed_mentions=discord.AllowedMentions(users=is_on(user_id, account, "ping")))
+                allowed_mentions=discord.AllowedMentions(users=may_ping(user_id, account)))
         except discord.HTTPException as error:
             print(f"alert failed for {account}: {error}")
 
