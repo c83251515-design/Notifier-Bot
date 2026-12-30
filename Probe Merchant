@@ -1,0 +1,38 @@
+-- Run while the merchant is in your server, with its shop window open. Only reads; writes psx_probe.txt.
+local out = {}
+local function add(line) if #out < 1500 then table.insert(out, line) end end
+
+local function dump(value, path, depth)
+    if type(value) ~= "table" then add(path .. " = " .. tostring(value)) return end
+    if depth > 4 then add(path .. " = {...}") return end
+    for key, child in pairs(value) do dump(child, path .. "." .. tostring(key), depth + 1) end
+end
+
+local function has_merchant(text) return string.find(string.lower(tostring(text)), "merchant", 1, true) ~= nil end
+
+local ok, err = pcall(function()
+    local library = require(game:GetService("ReplicatedStorage").Framework.Library)
+    for key, value in pairs(library) do
+        add("library key " .. tostring(key))
+        if has_merchant(key) then dump(value, "Library." .. tostring(key), 1) end
+    end
+    for key, value in pairs(library.Save.Get()) do
+        add("save key " .. tostring(key) .. " : " .. type(value))
+        if has_merchant(key) then dump(value, "Save." .. tostring(key), 1) end
+    end
+end)
+if not ok then add("library error: " .. tostring(err)) end
+
+for _, item in ipairs(game:GetDescendants()) do
+    pcall(function()
+        if has_merchant(item.Name) then add("instance " .. item.ClassName .. " " .. item:GetFullName()) end
+        if (item:IsA("TextLabel") or item:IsA("TextButton")) and item.Text ~= "" and has_merchant(item:GetFullName()) then
+            add("text " .. item:GetFullName() .. " = " .. item.Text)
+        end
+    end)
+end
+
+local text = table.concat(out, "\n")
+if writefile then writefile("psx_probe.txt", text) end
+if setclipboard then setclipboard(text) end
+print("[PSX probe] " .. #out .. " lines saved to psx_probe.txt and copied")
