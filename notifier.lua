@@ -1,6 +1,6 @@
 -- PSX notifier. Set getgenv().PSX_WEBHOOK and getgenv().PSX_DISCORD_ID first (the bot's /setup gives both).
 local CFG = {
-    BEAT_SECONDS = 60,
+    BEAT_SECONDS = 20,
     SCAN_SECONDS = 3,
     MERCHANT_WORD = "merchant",  -- looked for in the game's system chat messages
     MERCHANT_COOLDOWN = 60,
@@ -51,8 +51,20 @@ local function call(method, target, body)
     return nil, 429
 end
 
-local function notify(title, text, color, ping)
-    local mention = ping and type(user_id) == "string" and string.match(user_id, "^%d+$") ~= nil
+local enabled = {} -- filled from the bot's settings embed; a missing entry means on
+
+local function read_settings(response)
+    local ok, data = pcall(HttpService.JSONDecode, HttpService, response.Body)
+    local embed = ok and type(data) == "table" and type(data.embeds) == "table" and data.embeds[1]
+    if not embed or type(embed.description) ~= "string" then return end
+    for name, state in string.gmatch(embed.description, "(%a+): (%a+)") do
+        enabled[name] = state == "on"
+    end
+end
+
+local function notify(title, text, color, ping, feature)
+    if feature and enabled[feature] == false then return end
+    local mention = ping and enabled.ping ~= false and type(user_id) == "string" and string.match(user_id, "^%d+$") ~= nil
     return call("POST", url, {
         content = mention and ("<@" .. user_id .. ">") or "",
         allowed_mentions = { parse = {}, users = mention and { user_id } or nil },
@@ -119,13 +131,18 @@ local function beat()
     local response, code = call("PATCH", url .. "/messages/" .. message_id, { content = status_text() })
     -- only a deleted message is replaced; a network error keeps the id for the next beat
     if not response and code == 404 then message_id = nil end
+    if response then read_settings(response) end
 end
+
+-- one beat up front, so saved settings apply before the first alert
+local first_ok, first_err = pcall(beat)
+if not first_ok then warn("[PSX notify] heartbeat: " .. tostring(first_err)) end
 
 task.spawn(function()
     while alive do
+        task.wait(CFG.BEAT_SECONDS)
         local ok, err = pcall(beat)
         if not ok then warn("[PSX notify] heartbeat: " .. tostring(err)) end
-        task.wait(CFG.BEAT_SECONDS)
     end
 end)
 
@@ -139,12 +156,12 @@ task.spawn(function()
                 if pet.uid and not known[pet.uid] then
                     known[pet.uid] = true
                     local name = huge_name(pet)
-                    if name then notify("🎉 New huge pet", name, 0xFF286E, true) end
+                    if name then notify("🎉 New huge pet", name, 0xFF286E, true, "huge") end
                 end
             end
             local full = type(current.MaxSlots) == "number" and count >= current.MaxSlots
             if full and not was_full then
-                notify("📦 Inventory full", count .. "/" .. current.MaxSlots, 0xE0A020, true)
+                notify("📦 Inventory full", count .. "/" .. current.MaxSlots, 0xE0A020, true, "inventory")
             end
             was_full = full
         end
@@ -159,7 +176,7 @@ table.insert(connections, GuiService.ErrorMessageChanged:Connect(function()
     local ok, kind = pcall(function() return GuiService:GetErrorType() end)
     if ok and string.find(tostring(kind), "Teleport", 1, true) then return end
     env.psx_notify_stop()
-    notify("🔴 Disconnected", message, 0xC84141, true)
+    notify("🔴 Disconnected", message, 0xC84141, true, "disconnect")
 end))
 
 -- the game announces the merchant in system chat, wrapped in rich text tags
@@ -173,7 +190,7 @@ local ok, err = pcall(function()
         local left = string.find(lower, "departed", 1, true) ~= nil
         if os.clock() < (next_merchant[left] or 0) then return end
         next_merchant[left] = os.clock() + CFG.MERCHANT_COOLDOWN
-        if not left then notify("🛒 Merchant arrived", text, 0x408CFF, true) end
+        if not left then notify("🛒 Merchant arrived", text, 0x408CFF, true, "merchant") end
     end))
 end)
 if not ok then warn("[PSX notify] merchant alerts unavailable: " .. tostring(err)) end
