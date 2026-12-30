@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import tasks
@@ -26,7 +27,8 @@ CHANNELS = ("huges", "merchant", "alerts", "status", "commands")
 HOOKED = ("huges", "merchant", "alerts", "status")
 FEATURES = {"huge": "Huge pets", "merchant": "Merchant", "inventory": "Inventory full",
             "disconnect": "Disconnect", "offline": "Offline alert", "ping": "Ping me",
-            "stuck": "Stuck alert", "summary": "Hourly summary", "daily": "Daily report"}
+            "stuck": "Stuck alert", "summary": "Hourly summary", "daily": "Daily report",
+            "antiafk": "Anti-AFK", "rejoin": "Auto rejoin", "update": "Game update"}
 PERIODS = {"summary": ("Last hour", 3600), "daily": ("Daily report", 86400)}
 STUCK_AFTER = 600
 SAMPLE_EVERY, SAMPLES = 600, 1008  # one graph point per 10 minutes, 7 days
@@ -57,7 +59,13 @@ def is_on(user_id: str, account: str, feature: str) -> bool:
 
 def settings_text(user_id: str, account: str) -> str:
     # notifier.lua parses these "name: on/off" lines
-    return "\n".join(f"{f}: {'on' if is_on(user_id, account, f) else 'off'}" for f in FEATURES)
+    lines = [f"{f}: {'on' if is_on(user_id, account, f) else 'off'}" for f in FEATURES]
+    if users[user_id].get("watch"):
+        lines.append("watch: " + "|".join(users[user_id]["watch"]))
+    command = users[user_id]["accounts"].get(account, {}).get("cmd")
+    if command:
+        lines.append(f"cmd: {command}")
+    return "\n".join(lines)
 
 
 def account_name(content: str) -> str | None:
@@ -69,6 +77,8 @@ def totals(contents: list[str]) -> dict[str, int]:
     out: dict[str, int] = {}
     for content in contents:
         for name, value in re.findall(r"^([^:\n]+): ([\d,]+)$", content, re.M):
+            if name == "Game":
+                continue
             out[name] = out.get(name, 0) + int(value.replace(",", ""))
     return out
 
@@ -112,6 +122,8 @@ async def check_beat(user_id: str, account: str) -> None:
     key, now = (user_id, account), time.monotonic()
     entry = users[user_id]["accounts"][account]
     values = extras.parse(entry["content"])
+    if values.get("Game"):
+        users[user_id]["game"] = values["Game"]
 
     history = entry.setdefault("history", [])
     if not history or time.time() - history[-1][0] >= SAMPLE_EVERY:
@@ -156,6 +168,7 @@ class Bot(discord.Client):
         self.tree.copy_global_to(guild=GUILD)
         await self.tree.sync(guild=GUILD)
         watch_heartbeats.start()
+        watch_updates.start()
 
     async def on_ready(self) -> None:
         print(f"Logged in as {self.user}. Type /setup in your server.")
@@ -419,6 +432,76 @@ async def graph(interaction: discord.Interaction, account: str, currency: str = 
         text, file=discord.File(io.BytesIO(extras.chart(points)), "graph.png"), ephemeral=True)
 
 
+async def send_command(interaction: discord.Interaction, account: str, name: str) -> None:
+    user_id = str(interaction.user.id)
+    if (user_id, account) not in last_beat:
+        await interaction.response.send_message(f"{account} is not online.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    users[user_id]["accounts"][account]["cmd"] = f"{name} {time.time_ns()}"
+    save()
+    await push_settings(user_id, account)
+    await interaction.followup.send(f"Sent **{name}** to {account}. It can take 30 seconds.", ephemeral=True)
+
+
+@bot.tree.command(description="Make an account rejoin the game")
+@app_commands.guild_only()
+@app_commands.autocomplete(account=account_choices)
+async def rejoin(interaction: discord.Interaction, account: str) -> None:
+    await send_command(interaction, account, "rejoin")
+
+
+@bot.tree.command(description="Make an account leave the game")
+@app_commands.guild_only()
+@app_commands.autocomplete(account=account_choices)
+async def stop(interaction: discord.Interaction, account: str) -> None:
+    await send_command(interaction, account, "stop")
+
+
+@bot.tree.command(description="List an account's best pets")
+@app_commands.guild_only()
+@app_commands.autocomplete(account=account_choices)
+async def inventory(interaction: discord.Interaction, account: str) -> None:
+    await send_command(interaction, account, "inventory")
+
+
+@bot.tree.command(description="Ping me for a pet by name")
+@app_commands.guild_only()
+@app_commands.describe(pet="Part of the name; empty shows the list", remove="Remove it instead")
+async def watch(interaction: discord.Interaction, pet: str = "", remove: bool = False) -> None:
+    user_id = str(interaction.user.id)
+    if user_id not in users:
+        await interaction.response.send_message("Run /setup first.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    names = users[user_id].setdefault("watch", [])
+    pet = pet.strip().lower().replace("|", "")[:40]
+    if pet and remove and pet in names:
+        names.remove(pet)
+    elif pet and not remove and pet not in names and len(names) < 20:
+        names.append(pet)
+    save()
+    for account in list(users[user_id]["accounts"]):
+        await push_settings(user_id, account)
+    await interaction.followup.send("Watching: " + (", ".join(names) or "nothing"), ephemeral=True)
+
+
+@bot.tree.command(description="Currency earned per hour by each account")
+@app_commands.guild_only()
+@app_commands.autocomplete(currency=currency_choices)
+async def earnings(interaction: discord.Interaction, currency: str = "Diamonds",
+                   hours: app_commands.Range[int, 1, 168] = 1) -> None:
+    accounts = users.get(str(interaction.user.id), {}).get("accounts", {})
+    rates = []
+    for name, entry in accounts.items():
+        rate = extras.per_hour(entry.get("history", []), currency, time.time() - hours * 3600 - SAMPLE_EVERY)
+        if rate is not None:
+            rates.append((rate, name))
+    text = "\n".join(f"{name}: {rate:+,.0f}/h" for rate, name in sorted(rates, reverse=True))
+    await interaction.response.send_message(
+        f"**{currency} per hour**\n{text}"[:2000] if rates else "Not enough data yet.", ephemeral=True)
+
+
 @tasks.loop(seconds=30)
 async def watch_heartbeats() -> None:
     await send_reports()
@@ -438,6 +521,40 @@ async def watch_heartbeats() -> None:
                 allowed_mentions=discord.AllowedMentions(users=is_on(user_id, account, "ping")))
         except discord.HTTPException as error:
             print(f"alert failed for {account}: {error}")
+
+
+async def game_updated(universe: int) -> str | None:
+    """Roblox's last-updated time for the game, or None if it could not be read."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(f"https://games.roblox.com/v1/games?universeIds={universe}") as response:
+                response.raise_for_status()
+                return (await response.json())["data"][0]["updated"]
+    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, IndexError, ValueError) as error:
+        print(f"update check failed: {error!r}")
+        return None
+
+
+@tasks.loop(minutes=5)
+async def watch_updates() -> None:
+    for user_id, record in list(users.items()):
+        if not record.get("game"):
+            continue
+        updated = await game_updated(record["game"])
+        if updated is None or updated == record.get("game_updated"):
+            continue
+        # the first reading is only remembered
+        if record.get("game_updated") and is_on(user_id, "", "update"):
+            if not await alert(user_id, "", "🆕 Game update released",
+                               "Pet Simulator X was just updated. Rejoin your accounts to get it.", True):
+                continue
+        record["game_updated"] = updated
+        save()
+
+
+@watch_updates.before_loop
+async def before_updates() -> None:
+    await bot.wait_until_ready()
 
 
 @watch_heartbeats.before_loop
