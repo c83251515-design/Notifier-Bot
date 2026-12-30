@@ -55,12 +55,24 @@ local function call(method, target, body)
     return nil, 429
 end
 
+local watched, pending, last_command, primed = {}, nil, nil, false
 local enabled = {} -- filled from the bot's settings embed; a missing entry means on
 
 local function read_settings(response)
     local ok, data = pcall(HttpService.JSONDecode, HttpService, response.Body)
     local embed = ok and type(data) == "table" and type(data.embeds) == "table" and data.embeds[1]
-    if not embed or type(embed.description) ~= "string" then return end
+    if not embed or type(embed.description) ~= "string" then primed = true return end
+    watched = {}
+    for name in string.gmatch(string.match(embed.description, "watch: ([^\n]+)") or "", "[^|]+") do
+        table.insert(watched, name)
+    end
+    local action, id = string.match(embed.description, "cmd: (%a+) (%d+)")
+    -- a command already there when the script started is old, so it is not run again
+    if id and id ~= last_command then
+        if primed then pending = action end
+        last_command = id
+    end
+    primed = true
     for name, state in string.gmatch(embed.description, "(%a+): (%a+)") do
         enabled[name] = state == "on"
     end
@@ -91,6 +103,11 @@ local function huge_name(pet)
     if not (info and info.huge) then return nil end
     local variant = pet.dm and "Dark Matter " or pet.r and "Rainbow " or pet.g and "Golden " or ""
     return variant .. tostring(info.name or pet.id), info
+end
+
+local function pet_label(pet, info)
+    local variant = pet.dm and "Dark Matter " or pet.r and "Rainbow " or pet.g and "Golden " or ""
+    return variant .. tostring(info.name or pet.id)
 end
 
 -- The directory's image field name is not known, so take any asset id, preferring "thumb" keys.
@@ -144,6 +161,8 @@ end
 local function status_text()
     local lines = { string.format("🟢 Online as %s | %d min | updated <t:%d:R>",
         Player.Name, math.floor((os.clock() - started) / 60), os.time()) }
+    -- lets the bot watch this game for updates
+    if tonumber(game.GameId) then table.insert(lines, string.format("Game: %.0f", game.GameId)) end
     local current = get_save()
     if current then
         local count, huges = 0, {}
@@ -231,6 +250,15 @@ task.spawn(function()
                     if name and enabled.huge ~= false then
                         notify("huges", "🎉 New huge pet", name, 0xFF286E, true, "huge", icon_url(info, pet.g))
                     end
+                    local found = library.Directory.Pets[tostring(pet.id)]
+                    if not name and found and found.name then
+                        for _, wanted in ipairs(watched) do
+                            if string.find(string.lower(tostring(found.name)), wanted, 1, true) then
+                                notify("huges", "⭐ Watched pet", pet_label(pet, found), 0xFFD23F, true, nil, icon_url(found, pet.g))
+                                break
+                            end
+                        end
+                    end
                 end
             end
             local full = type(current.MaxSlots) == "number" and count >= current.MaxSlots
@@ -243,6 +271,91 @@ task.spawn(function()
     end
 end)
 
+local TeleportService = game:GetService("TeleportService")
+local LOADER = "https://raw.githubusercontent.com/c83251515-design/Notifier-Bot/refs/heads/main/notifier.lua"
+
+-- runs the tracker again after a teleport, when the executor supports it
+local queue = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
+if queue and not env.psx_queued then
+    env.psx_queued = true
+    local lines = { "repeat task.wait() until game:IsLoaded()", "getgenv().PSX_WEBHOOKS = {" }
+    for kind, link in pairs(hooks) do table.insert(lines, string.format("%s = %q,", kind, link)) end
+    table.insert(lines, "}")
+    table.insert(lines, string.format("getgenv().PSX_DISCORD_ID = %q", tostring(user_id)))
+    table.insert(lines, string.format("loadstring(game:HttpGet(%q))()", LOADER))
+    pcall(queue, table.concat(lines, "\n"))
+end
+
+local function rejoin_game()
+    for attempt = 1, 3 do
+        local ok, err = pcall(function() TeleportService:Teleport(game.PlaceId, Player) end)
+        if not ok then warn("[PSX notify] rejoin failed: " .. tostring(err)) end
+        task.wait(30 * attempt)
+    end
+end
+
+local function best_pets()
+    local current = get_save()
+    if not current then return "Save not available." end
+    local groups, list = {}, {}
+    for _, pet in pairs(current.Pets) do
+        local info = library.Directory.Pets[tostring(pet.id)]
+        if info then
+            local label = pet_label(pet, info)
+            local group = groups[label]
+            if not group then
+                group = { label = label, count = 0,
+                    rank = (info.huge and 10 or 0) + (pet.dm and 3 or pet.r and 2 or pet.g and 1 or 0) }
+                groups[label] = group
+                table.insert(list, group)
+            end
+            group.count = group.count + 1
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.rank ~= b.rank then return a.rank > b.rank end
+        return a.label < b.label
+    end)
+    local lines = {}
+    for i = 1, math.min(#list, 30) do table.insert(lines, list[i].label .. " x" .. list[i].count) end
+    return table.concat(lines, "\n")
+end
+
+local function run_command(action)
+    if action == "inventory" then
+        notify("huges", "🎒 Best pets", best_pets(), 0x408CFF, false)
+    elseif action == "rejoin" then
+        notify("alerts", "🔁 Rejoining", "Requested from Discord.", 0x408CFF, false)
+        rejoin_game()
+    elseif action == "stop" then
+        env.psx_notify_stop() -- first, so the kick is not treated as a disconnect
+        notify("alerts", "🔴 Disconnected", "Stopped from Discord.", 0xC84141, false)
+        Player:Kick("Stopped from Discord")
+    end
+end
+
+task.spawn(function()
+    while alive do
+        local action = pending
+        pending = nil
+        if action then
+            local ok, err = pcall(run_command, action)
+            if not ok then warn("[PSX notify] command failed: " .. tostring(err)) end
+        end
+        task.wait(2)
+    end
+end)
+
+table.insert(connections, Player.Idled:Connect(function()
+    if enabled.antiafk == false then return end
+    local ok, err = pcall(function()
+        local VirtualUser = game:GetService("VirtualUser")
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+    if not ok then warn("[PSX notify] anti-AFK failed: " .. tostring(err)) end
+end))
+
 table.insert(connections, GuiService.ErrorMessageChanged:Connect(function()
     local message = GuiService:GetErrorMessage()
     if message == "" then return end
@@ -251,6 +364,11 @@ table.insert(connections, GuiService.ErrorMessageChanged:Connect(function()
     if ok and string.find(tostring(kind), "Teleport", 1, true) then return end
     env.psx_notify_stop()
     notify("alerts", "🔴 Disconnected", message, 0xC84141, true, "disconnect")
+    -- rejoining after a login elsewhere would only kick that device
+    if enabled.rejoin ~= false and not string.find(string.lower(message), "same account", 1, true) then
+        task.wait(10)
+        rejoin_game()
+    end
 end))
 
 -- the game announces the merchant in system chat, wrapped in rich text tags
