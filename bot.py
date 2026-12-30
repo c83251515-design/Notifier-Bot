@@ -1,5 +1,6 @@
 """PSX tracker: one private category per user, shared by all of that user's Roblox accounts."""
 import asyncio
+import io
 import json
 import os
 import re
@@ -10,6 +11,8 @@ from pathlib import Path
 import discord
 from discord import app_commands
 from discord.ext import tasks
+
+import extras
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 GUILD_ID = os.environ.get("GUILD_ID", "").strip()
@@ -22,11 +25,17 @@ OFFLINE_AFTER = 200  # seconds; the script beats every 20
 CHANNELS = ("huges", "merchant", "alerts", "status", "commands")
 HOOKED = ("huges", "merchant", "alerts", "status")
 FEATURES = {"huge": "Huge pets", "merchant": "Merchant", "inventory": "Inventory full",
-            "disconnect": "Disconnect", "offline": "Offline alert", "ping": "Ping me"}
+            "disconnect": "Disconnect", "offline": "Offline alert", "ping": "Ping me",
+            "stuck": "Stuck alert", "summary": "Hourly summary", "daily": "Daily report"}
+PERIODS = {"summary": ("Last hour", 3600), "daily": ("Daily report", 86400)}
+STUCK_AFTER = 600
+SAMPLE_EVERY, SAMPLES = 600, 1008  # one graph point per 10 minutes, 7 days
 
 users: dict[str, dict] = json.loads(DB_FILE.read_text(encoding="utf-8")) if DB_FILE.exists() else {}
 last_beat: dict[tuple[str, str], float] = {}  # (user id, account); memory only, so restarts raise no alerts
 merchant_seen: dict[tuple, float] = {}
+activity_seen: dict[tuple[str, str], list] = {}  # [signature, since, already alerted]
+low_alerted: set[tuple[str, str]] = set()
 lock = asyncio.Lock()
 
 
@@ -79,6 +88,64 @@ async def push_settings(user_id: str, account: str) -> None:
         print(f"settings update failed for {account}: {error}")
 
 
+async def alert(user_id: str, account: str, title: str, text: str, ping: bool) -> bool:
+    channel = bot.get_channel(users[user_id]["channels"].get("alerts", 0))
+    if channel is None:
+        return False
+    mention = ping and is_on(user_id, account, "ping")
+    try:
+        await channel.send(f"<@{user_id}>" if mention else None,
+                           embed=discord.Embed(title=title, description=text[:4000]),
+                           allowed_mentions=discord.AllowedMentions(users=mention))
+    except discord.HTTPException as error:
+        print(f"alert failed for {account}: {error}")
+        return False
+    return True
+
+
+def current_values(user_id: str) -> dict[str, dict[str, int]]:
+    accounts = users.get(user_id, {}).get("accounts", {})
+    return {n: extras.parse(e["content"]) for n, e in accounts.items() if e.get("content")}
+
+
+async def check_beat(user_id: str, account: str) -> None:
+    key, now = (user_id, account), time.monotonic()
+    entry = users[user_id]["accounts"][account]
+    values = extras.parse(entry["content"])
+
+    history = entry.setdefault("history", [])
+    if not history or time.time() - history[-1][0] >= SAMPLE_EVERY:
+        history.append([int(time.time()), extras.currencies(values)])
+        del history[:-SAMPLES]
+
+    signature = extras.activity(values)
+    state = activity_seen.get(key)
+    if state is None or state[0] != signature:
+        activity_seen[key] = [signature, now, False]
+    elif not state[2] and now - state[1] >= STUCK_AFTER and is_on(user_id, account, "stuck"):
+        state[2] = await alert(user_id, account, f"⚠️ {account} looks stuck",
+                               "Pet and egg counts have not changed for 10 minutes.", True)
+
+    if not extras.low_inventory(values):
+        if values.get("Pets", 0) < values.get("Slots", 0) * 0.85:
+            low_alerted.discard(key)
+    elif key not in low_alerted and is_on(user_id, account, "inventory"):
+        if await alert(user_id, account, f"📦 {account}: inventory almost full",
+                       f"{values['Pets']:,}/{values['Slots']:,}", True):
+            low_alerted.add(key)
+
+    for goal in list(users[user_id].get("goals", [])):
+        if goal["account"] not in (None, account):
+            continue
+        names = [goal["account"]] if goal["account"] else list(users[user_id]["accounts"])
+        everyone = current_values(user_id)
+        have = sum(everyone.get(n, {}).get(goal["currency"], 0) for n in names)
+        if have >= goal["amount"] and await alert(
+                user_id, account, "🎯 Goal reached",
+                f"{goal['account'] or 'All accounts'}: {have:,} {goal['currency']}", True):
+            users[user_id]["goals"].remove(goal)
+
+
 class Bot(discord.Client):
     def __init__(self) -> None:
         intents = discord.Intents(guilds=True, guild_messages=True, message_content=True)
@@ -105,6 +172,7 @@ class Bot(discord.Client):
         if entry.get("content") != content:
             entry["content"], entry["message"] = content, payload.message_id
             last_beat[(user_id, account)] = time.monotonic()
+            await check_beat(user_id, account)
             save()
             embeds = payload.data.get("embeds") or [{}]
             if embeds[0].get("description") != settings_text(user_id, account):
@@ -278,13 +346,88 @@ async def stats(interaction: discord.Interaction, account: str | None = None) ->
         await interaction.followup.send(f"**Totals, {len(chosen)} accounts**\n{text}"[:2000], ephemeral=True)
 
 
+async def send_reports() -> None:
+    for user_id, account in list(last_beat):
+        entry = users[user_id]["accounts"][account]
+        for feature, (title, period) in PERIODS.items():
+            base = entry.setdefault("base", {}).get(feature)
+            values = extras.parse(entry["content"])
+            if base and time.time() - base[0] < period:
+                continue
+            # a base much older than the period comes from a long break, so only restart from here
+            if base and time.time() - base[0] < period * 1.5 and is_on(user_id, account, feature):
+                await alert(user_id, account, f"📊 {title}: {account}", extras.report(base[1], values), False)
+            entry["base"][feature] = [time.time(), values]
+            save()
+
+
+@bot.tree.command(description="Ping me when a currency reaches an amount")
+@app_commands.guild_only()
+@app_commands.describe(currency="For example Diamonds", amount="For example 500m or 1b, 0 removes it",
+                       account="Leave empty to add up all accounts")
+@app_commands.autocomplete(account=account_choices)
+async def goal(interaction: discord.Interaction, currency: str, amount: str, account: str | None = None) -> None:
+    user_id = str(interaction.user.id)
+    record, number = users.get(user_id), extras.parse_amount(amount)
+    if record is None or number is None or (account and account not in record["accounts"]):
+        await interaction.response.send_message("Check the amount and account, and run /setup first.", ephemeral=True)
+        return
+    goals = record.setdefault("goals", [])
+    goals[:] = [g for g in goals if (g["currency"], g["account"]) != (currency, account)]
+    if number:
+        goals.append({"currency": currency, "amount": number, "account": account})
+    save()
+    listed = "\n".join(f"{g['currency']}: {g['amount']:,} ({g['account'] or 'all'})" for g in goals)
+    await interaction.response.send_message(listed[:2000] or "No goals.", ephemeral=True)
+
+
+@goal.autocomplete("currency")
+async def currency_choices(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    names = {"Diamonds"}
+    for values in current_values(str(interaction.user.id)).values():
+        names |= extras.currencies(values).keys()
+    return [app_commands.Choice(name=n, value=n) for n in sorted(names) if current.lower() in n.lower()][:25]
+
+
+@bot.tree.command(description="All huge pets on your accounts")
+@app_commands.guild_only()
+async def huges(interaction: discord.Interaction) -> None:
+    total, lines = 0, []
+    for account, values in current_values(str(interaction.user.id)).items():
+        found = extras.huges(values)
+        if found:
+            total += sum(found.values())
+            lines.append(f"**{account}**")
+            lines += [f"{name} x{count}" for name, count in found.items()]
+    text = f"Total: {total}\n" + "\n".join(lines) if lines else "No huge pets found."
+    await interaction.response.send_message(text[:2000], ephemeral=True)
+
+
+@bot.tree.command(description="Chart of a currency over the last 7 days")
+@app_commands.guild_only()
+@app_commands.autocomplete(account=account_choices, currency=currency_choices)
+async def graph(interaction: discord.Interaction, account: str, currency: str = "Diamonds") -> None:
+    history = users.get(str(interaction.user.id), {}).get("accounts", {}).get(account, {}).get("history", [])
+    points = [(t, values.get(currency, 0)) for t, values in history if t >= time.time() - 7 * 86400]
+    if len(points) < 2:
+        await interaction.response.send_message("Not enough data yet. Try again in 20 minutes.", ephemeral=True)
+        return
+    values = [v for _, v in points]
+    text = (f"**{account}, {currency}**\n<t:{points[0][0]}:f> to <t:{points[-1][0]}:f>\n"
+            f"Low {min(values):,} · High {max(values):,} · Now {values[-1]:,}")
+    await interaction.response.send_message(
+        text, file=discord.File(io.BytesIO(extras.chart(points)), "graph.png"), ephemeral=True)
+
+
 @tasks.loop(seconds=30)
 async def watch_heartbeats() -> None:
+    await send_reports()
     now = time.monotonic()
     for key, seen in list(last_beat.items()):
         if now - seen < OFFLINE_AFTER:
             continue
         del last_beat[key]
+        activity_seen.pop(key, None)
         user_id, account = key
         channel = bot.get_channel(users[user_id]["channels"].get("alerts", 0))
         if channel is None or not is_on(user_id, account, "offline"):
