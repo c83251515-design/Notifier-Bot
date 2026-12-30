@@ -81,7 +81,7 @@ end
 -- channel: which webhook; image: optional thumbnail link
 local function notify(channel, title, text, color, ping, feature, image)
     if feature and enabled[feature] == false then return end
-    local mention = ping and enabled.ping ~= false and type(user_id) == "string" and string.match(user_id, "^%d+$") ~= nil
+    local mention = ping and (enabled.ping ~= false or (feature == "huge" and enabled.hugeping == true)) and type(user_id) == "string" and string.match(user_id, "^%d+$") ~= nil
     local footer = Player.Name
     if channel == "merchant" then footer = footer .. " | " .. tostring(game.JobId) end
     return call("POST", hooks[channel], {
@@ -91,6 +91,21 @@ local function notify(channel, title, text, color, ping, feature, image)
             thumbnail = image and { url = image } or nil,
             footer = { text = footer }, timestamp = DateTime.now():ToIsoDate() } },
     })
+end
+
+local function commas(number)
+    local text = string.format("%.0f", number)
+    local count
+    repeat text, count = string.gsub(text, "^(%d+)(%d%d%d)", "%1,%2") until count == 0
+    return text
+end
+
+local function hatch_state()
+    local hook = env.psx_hook
+    if not (hook and hook.stats and type(hook.stats.hatches) == "number") then return nil end
+    local ok, egg = pcall(function() return hook.hatch_api.get().egg end)
+    local running_ok, running = pcall(function() return hook.hatch_running() end)
+    return hook.stats.hatches, ok and egg or nil, running_ok and running == true
 end
 
 local function get_save()
@@ -145,13 +160,6 @@ for _, pet in pairs(save.Pets) do
 end
 
 local started, was_full = os.clock(), false
-local function commas(number)
-    local text = string.format("%.0f", number)
-    local count
-    repeat text, count = string.gsub(text, "^(%d+)(%d%d%d)", "%1,%2") until count == 0
-    return text
-end
-
 -- currency keys in the save are spaced ("Tech Coins"); single words are listed here
 local SINGLE_WORD = { Diamonds = true, Gems = true, Coins = true, Stars = true, Popsicles = true, RAP = true }
 local function is_currency(key)
@@ -185,6 +193,11 @@ local function status_text()
             end
         end
         table.sort(keys)
+        local _, egg, running = hatch_state()
+        local info = running and egg and library.Directory.Eggs and library.Directory.Eggs[egg]
+        if info and type(info.cost) == "number" and info.cost > 0 and type(current[info.currency]) == "number" then
+            table.insert(lines, "Egg left: " .. commas(math.floor(current[info.currency] / info.cost)))
+        end
         for _, key in ipairs(keys) do table.insert(lines, key .. ": " .. commas(current[key])) end
         for name, amount in pairs(huges) do table.insert(lines, name .. ": " .. amount) end
     end
@@ -195,6 +208,33 @@ local function status_text()
         table.insert(kept, line)
     end
     return table.concat(kept, "\n")
+end
+
+-- eggs since the last huge, kept on disk so it survives rejoins
+local luck_file = "psx_luck_" .. Player.Name .. ".txt"
+local since, counted_from_huge, last_count = 0, false, nil
+if readfile and isfile and isfile(luck_file) then
+    local saved, flag = string.match(readfile(luck_file), "^(%d+) (%d)$")
+    since, counted_from_huge = tonumber(saved) or 0, flag == "1"
+end
+local function count_eggs()
+    local hatches = hatch_state()
+    if not hatches then return end
+    if last_count then since = since + (hatches >= last_count and hatches - last_count or hatches) end
+    last_count = hatches
+    if writefile then writefile(luck_file, since .. " " .. (counted_from_huge and 1 or 0)) end
+end
+count_eggs()
+
+local function huge_details(label)
+    local hatches, egg = hatch_state()
+    if not hatches then return label end
+    count_eggs()
+    local text = label .. "\nEgg: " .. tostring(egg or "unknown") .. "\n"
+        .. (counted_from_huge and "Eggs since last huge: " or "Eggs since tracking started: ") .. commas(since)
+    since, counted_from_huge = 0, true
+    if writefile then writefile(luck_file, "0 1") end
+    return text
 end
 
 -- the status message id is kept on disk, so a rejoin or re-run edits the same message
@@ -248,7 +288,7 @@ task.spawn(function()
                     known[pet.uid] = true
                     local name, info = huge_name(pet)
                     if name and enabled.huge ~= false then
-                        notify("huges", "🎉 New huge pet", name, 0xFF286E, true, "huge", icon_url(info, pet.g))
+                        notify("huges", "🎉 New huge pet", huge_details(name), 0xFF286E, true, "huge", icon_url(info, pet.g))
                     end
                     local found = library.Directory.Pets[tostring(pet.id)]
                     if not name and found and found.name then
@@ -343,6 +383,36 @@ task.spawn(function()
             if not ok then warn("[PSX notify] command failed: " .. tostring(err)) end
         end
         task.wait(2)
+    end
+end)
+
+-- the hatch script prints why the server refused a buy
+local refusal, refused_at = nil, -1e9
+table.insert(connections, game:GetService("LogService").MessageOut:Connect(function(message)
+    local reason = string.match(message, "%[PSX turbo%] refused: (.+)") or string.match(message, "%[PSX%] Refused: (.+)")
+    if reason then refusal, refused_at = reason, os.clock() end
+end))
+
+task.spawn(function()
+    local seen, progressed, told, was_running = nil, os.clock(), false, false
+    while alive do
+        pcall(count_eggs)
+        local hatches, _, running = hatch_state()
+        if hatches then
+            if hatches ~= seen then
+                seen, progressed, told = hatches, os.clock(), false
+                was_running = was_running or running
+            end
+            was_running = was_running or running
+            local recent = os.clock() - refused_at < 180
+            -- stopping by hand leaves no refusal, so it is not reported
+            if was_running and not told and os.clock() - progressed > 90 and (running or recent) then
+                told = true
+                notify("alerts", "🥚 Hatching stopped", recent and refusal or "No reason was given.",
+                    0xE0A020, true, "hatch")
+            end
+        end
+        task.wait(10)
     end
 end)
 
