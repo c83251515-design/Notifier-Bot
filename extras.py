@@ -3,7 +3,7 @@ import re
 import struct
 import zlib
 
-NOT_CURRENCY = ("Pets", "Slots", "Hatched")
+NOT_CURRENCY = ("Pets", "Slots", "Hatched", "Game")
 
 
 def parse(content: str) -> dict[str, int]:
@@ -51,6 +51,13 @@ def low_inventory(values: dict[str, int]) -> bool:
 def activity(values: dict[str, int]) -> tuple:
     """What must keep changing while an account is farming."""
     return values.get("Pets"), values.get("Hatched")
+
+
+def per_hour(history: list, currency: str, since: float) -> float | None:
+    points = [(t, v.get(currency, 0)) for t, v in history if t >= since]
+    if len(points) < 2 or points[-1][0] <= points[0][0]:
+        return None
+    return (points[-1][1] - points[0][1]) * 3600 / (points[-1][0] - points[0][0])
 
 
 def chart(points: list[tuple[float, int]], width: int = 800, height: int = 300) -> bytes:
