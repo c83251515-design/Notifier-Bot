@@ -3,7 +3,7 @@ import re
 import struct
 import zlib
 
-NOT_CURRENCY = ("Pets", "Slots", "Hatched", "Game")
+NOT_CURRENCY = ("Pets", "Slots", "Hatched", "Game", "Egg left")
 
 
 def parse(content: str) -> dict[str, int]:
@@ -58,6 +58,28 @@ def per_hour(history: list, currency: str, since: float) -> float | None:
     if len(points) < 2 or points[-1][0] <= points[0][0]:
         return None
     return (points[-1][1] - points[0][1]) * 3600 / (points[-1][0] - points[0][0])
+
+
+def in_quiet(hour: int, start: int, end: int) -> bool:
+    """Whether hour is inside start..end, which may run past midnight."""
+    return start <= hour < end if start <= end else hour >= start or hour < end
+
+
+def add_today(today: dict, date: str, old: dict[str, int], new: dict[str, int]) -> dict:
+    """Adds what changed between two readings to the day's counters."""
+    if today.get("date") != date:
+        today = {"date": date, "eggs": 0, "huges": 0}
+    if "Hatched" in new and "Hatched" in old:
+        gained = new["Hatched"] - old["Hatched"]
+        today["eggs"] += gained if gained >= 0 else new["Hatched"]
+    if old:
+        today["huges"] += sum(max(0, v - old.get(n, 0)) for n, v in huges(new).items())
+    return today
+
+
+def luck(counts: list[int]) -> str:
+    return (f"{len(counts)} huges, {sum(counts) // len(counts):,} eggs each on average. "
+            f"Luckiest {min(counts):,}, unluckiest {max(counts):,}.")
 
 
 def chart(points: list[tuple[float, int]], width: int = 800, height: int = 300) -> bytes:
